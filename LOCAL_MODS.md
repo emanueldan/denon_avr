@@ -38,6 +38,12 @@ Upstream files only carry one or two lines marked `# LOCAL HOOK` (search for it)
 - **Input mode** select limited to ARC/eARC on the TV source when that is active.
 - **Channel levels** (`CV?`) re-read on an audio signal change and after an Amp Assign change
   (the receiver reports them only while audio plays).
+- **Power refresh** (approved 2026-12-05): after the TV powers the receiver on over HDMI
+  ARC/CEC the AVR-X1400H may push no `PWON`/`ZMON` (Home Assistant stayed "off" for 16 h while
+  `MV` pushes arrived). While the main zone is off, a pushed `MV`/`SI`/`MS`/`CV`/`SSINFAISSIG`
+  line makes the device ask `ZM?` + `PW?` (at most every 10 s), and every coordinator poll
+  (~60 s) asks them too. Hook: `LocalDenonAvrDevice` wraps `StateSync.handle_line` (instance
+  attribute) and extends `async_poll`.
 - **Fixed volume scale**: `volume_level = raw / 100` like the core `denonavr` integration
   (0.30 = 30 = -50 dB), independent of the `MVMAX` the receiver reports.
 

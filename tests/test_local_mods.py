@@ -181,6 +181,89 @@ async def test_amp_assign_uses_the_menu_only_after_all_direct_attempts(monkeypat
     assert menu == ["front_height"]
 
 
+# Power refresh (approved 2026-12-05) ---------------------------------------------
+
+def _power_device(monkeypatch, connected=True):
+    """A device whose telnet only records what is sent."""
+    device = _device()
+    sent: list[str] = []
+
+    async def send(command):
+        sent.append(command)
+
+    monkeypatch.setattr(device._telnet, "async_send", send)
+    monkeypatch.setattr(type(device._telnet), "connected", property(lambda _self: connected))
+    return device, sent
+
+
+async def _drain(device):
+    import asyncio
+
+    while device._tasks.pending:
+        await asyncio.gather(*list(device._tasks.pending))
+
+
+async def test_zone_event_while_off_asks_the_power_state(monkeypatch):
+    # TV powered the AVR over CEC: no ZMON, but MV pushes arrive.
+    device, sent = _power_device(monkeypatch)
+    device._sync.handle_line("ZMOFF")
+    assert device.state.zone("main").power is False
+    device._sync.handle_line("MV43")
+    device._sync.handle_line("MV435")  # within the gap: not asked again
+    await _drain(device)
+    assert sent == ["ZM?", "PW?"]
+    # The receiver answers: the main zone is on, events no longer ask.
+    device._sync.handle_line("ZMON")
+    device._power_check_at = float("-inf")
+    device._sync.handle_line("MV44")
+    await _drain(device)
+    # (ZMON makes upstream re-read other groups; only the power queries matter here.)
+    assert [c for c in sent if c in ("ZM?", "PW?")] == ["ZM?", "PW?"]
+    assert device.state.zone("main").power is True
+
+
+async def test_unrelated_lines_while_off_do_not_ask(monkeypatch):
+    device, sent = _power_device(monkeypatch)
+    device._sync.handle_line("ZMOFF")
+    for line in ("MVMAX 980", "MSQUICK0", "PWSTANDBY", "Z2OFF"):
+        device._sync.handle_line(line)
+    await _drain(device)
+    assert sent == []
+
+
+async def test_power_unknown_does_not_ask(monkeypatch):
+    # Before the first ZM answer (connect resync) nothing extra is sent.
+    device, sent = _power_device(monkeypatch)
+    device._sync.handle_line("MV43")
+    await _drain(device)
+    assert sent == []
+
+
+async def test_poll_asks_the_power_state_only_while_off(monkeypatch):
+    from avr.device import DenonAvrDevice
+
+    async def no_poll(_self):
+        return None
+
+    monkeypatch.setattr(DenonAvrDevice, "async_poll", no_poll)
+    device, sent = _power_device(monkeypatch)
+    device._sync.handle_line("ZMOFF")
+    await device.async_poll()
+    assert sent == ["ZM?", "PW?"]
+    device._sync.handle_line("ZMON")
+    await _drain(device)
+    await device.async_poll()
+    assert [c for c in sent if c in ("ZM?", "PW?")] == ["ZM?", "PW?"]
+
+
+async def test_power_queries_wait_for_telnet(monkeypatch):
+    device, sent = _power_device(monkeypatch, connected=False)
+    device._sync.handle_line("ZMOFF")
+    device._sync.handle_line("SITV")
+    await _drain(device)
+    assert sent == []
+
+
 # Hooks ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("file", "needle"), [

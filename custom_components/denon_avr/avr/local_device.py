@@ -36,6 +36,18 @@ AMP_ASSIGN = {
 # on-screen-menu fallback. Each attempt waits ~6.5 s (push, then the speaker setup).
 AMP_ASSIGN_DIRECT_ATTEMPTS = 3
 
+# Power refresh (approved 2026-12-05): when the TV powers the AVR-X1400H on over
+# HDMI ARC/CEC, the receiver sometimes pushes no PWON/ZMON (seen live: Home Assistant
+# showed "off" for 16 h while MV pushes kept arriving; even the receiver's own
+# StatusLite page said OFF). Asking ZM?/PW? makes it report the real state. So the
+# power is asked (a) when an event that implies a running main zone arrives while it is
+# off, at most once per POWER_RECHECK_MIN_GAP seconds, and (b) on every coordinator
+# poll (~60 s) while the main zone is off.
+POWER_QUERIES = ("ZM?", "PW?")
+POWER_RECHECK_MIN_GAP = 10.0
+# Pushed lines that only a running main zone sends on its own.
+POWER_HINT_PREFIXES = ("MV", "SI", "MS", "CV", "SSINFAISSIG")
+
 
 def is_x1400h(device) -> bool:
     """The Amp Assign handling is specific to the AVR-X1400H."""
@@ -96,6 +108,47 @@ class LocalDenonAvrDevice(DenonAvrDevice):
         self._discovery_service._parser = parser
         # The menu commands are stateful: serialize Amp Assign changes.
         self._amp_assign_lock = asyncio.Lock()
+        # Power refresh: the telnet client calls self._sync.handle_line(line) through a
+        # lambda, so an instance attribute here sees every pushed line first.
+        if not callable(getattr(self._sync, "handle_line", None)):
+            raise RuntimeError("denon_avr local mods: StateSync has no handle_line (upstream changed)")
+        self._upstream_handle_line = self._sync.handle_line
+        self._sync.handle_line = self._handle_line_with_power_check
+        self._power_check_at = float("-inf")
+
+    # Power refresh (approved 2026-12-05) -----------------------------------------
+
+    def _main_zone_off(self) -> bool:
+        return self._state.zone("main").power is False
+
+    def _handle_line_with_power_check(self, line: str) -> None:
+        self._upstream_handle_line(line)
+        if (
+            line.startswith(POWER_HINT_PREFIXES)
+            and not line.startswith(("MVMAX", "MSQUICK"))
+            and self._main_zone_off()
+        ):
+            self._schedule_power_check()
+
+    def _schedule_power_check(self) -> None:
+        now = monotonic()
+        if now - self._power_check_at < POWER_RECHECK_MIN_GAP:
+            return
+        self._power_check_at = now
+        _LOGGER.debug("Main zone is off but the receiver pushes zone events: asking its power state")
+        self._tasks.create(self._send_power_queries())
+
+    async def _send_power_queries(self) -> None:
+        if not self._telnet.connected:
+            return
+        for query in POWER_QUERIES:
+            await self._telnet.async_send(query)
+
+    async def async_poll(self) -> None:
+        await super().async_poll()
+        if self._main_zone_off():
+            self._power_check_at = monotonic()
+            await self._send_power_queries()
 
     # Volume: fixed scale (raw / 100) ------------------------------------------
 
